@@ -1,0 +1,16 @@
+Lab 2 Notes
+
+ Kirill Khon
+
+description:
+
+Parts 1 and 2 (Lamport and vector clocks): Every node keeps a Lamport integer clock and a vector clock dictionary. When sending a chat message, it bumps its own counters, saves the message locally, responds right away, and puts the peer sends in a background queue so a broken network doesn't block `/say`. Duplicates are skipped using message IDs so they don't bump the clocks.
+Part 3 (Causal order):Each chat message also carries a seen map with how many messages from each node the sender had in its log. On receive, if my local counts are smaller for any sender, I hold the message in a `waiting` list and re-check it after every message I deliver. Clocks only update when a message is actually delivered.
+Part 4 (Replicated KV store): Each key stores a list of (value, vc) versions. On a write, I take the client's `context`, increment this node's own counter for that key, drop any older versions dominated by the new one, and keep concurrent versions as conflicts. Writes replicate in the background with ID deduplication.
+Part 6 (Snapshot): Implemented Chandy-Lamport on top of the same background queue. `/transfer` deducts the money immediately and adds it on arrival. `/snapshot` records the local balance, opens all peer channels, and sends markers; any transfer arriving on a still-open channel gets recorded as in-flight.
+
+limits:
+
+- Everything is kept in memory, so restarting a node wipes its state.
+- The retry worker sends from one FIFO queue with a 1-second timeout. It's simple and works well for partitions, though if one peer is down it can delay sends to another peer behind it in the queue until the retry ticks past.
+- Like the README mentions, two writes to the same node with the exact same stale context will overwrite each other since there is only one counter per node.
