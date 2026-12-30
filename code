@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import threading
@@ -11,7 +12,7 @@ from urllib.parse import urlparse
 NODE_ID = os.environ.get("NODE_ID", "node-a")
 raw_peers = os.environ.get("PEERS", "")
 
-parse PEERS env var (handles both "node-b:8000" and "node-b=node-b:8000")
+# parse PEERS env var (handles both "node-b:8000" and "node-b=node-b:8000")
 PEERS = {}
 for item in raw_peers.split(","):
     item = item.strip()
@@ -44,7 +45,7 @@ class Node:
     def __init__(self, node_id, peers):
         self.node_id = node_id
         self.peers = peers
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
         self.lamport = 0
         self.vc = {}
@@ -63,9 +64,8 @@ class Node:
         self.done_txs = set()
         self.snapshots = {}
 
-        self.outbox = []
+        self.outbox = {p: [] for p in peers}
         self.cv = threading.Condition(self.lock)
-        self.running = True
 
     def queue_send(self, kind, target, data):
         item = {
@@ -75,7 +75,7 @@ class Node:
             "data": data,
         }
         with self.cv:
-            self.outbox.append(item)
+            self.outbox[target].append(item)
             self.cv.notify_all()
 
     def _deliver_msg(self, msg):
@@ -125,8 +125,7 @@ class Node:
             self.vc[self.node_id] = self.vc.get(self.node_id, 0) + 1
 
             msg_vc = dict(self.vc)
-            msg_seen = dict(self.seen_counts)
-            msg_seen[self.node_id] = msg_seen.get(self.node_id, 0) + 1
+            msg_seen = dict(self.seen_counts)  # BEFORE this message
 
             msg = {
                 "id": f"{self.node_id}-chat-{self.msg_seq}",
@@ -138,17 +137,15 @@ class Node:
             }
 
             self.seen_ids.add(msg["id"])
-            self.seen_counts[self.node_id] = msg_seen[self.node_id]
+            self.seen_counts[self.node_id] = msg_seen.get(self.node_id, 0) + 1
             self.log.append({
                 "text": text,
                 "from": self.node_id,
                 "lamport": msg["lamport"],
                 "vc": dict(msg_vc),
             })
-            targets = [p for p in self.peers if p != self.node_id]
-
-        for p in targets:
-            self.queue_send("chat", p, msg)
+            for p in self.peers:
+                self.queue_send("chat", p, msg)
         return msg
 
     def handle_chat(self, msg):
@@ -208,10 +205,8 @@ class Node:
                 "vc": new_vc,
             }
             self._apply_kv(key, ver)
-            targets = [p for p in self.peers if p != self.node_id]
-
-        for p in targets:
-            self.queue_send("kv", p, {"key": key, "version": ver})
+            for p in self.peers:
+                self.queue_send("kv", p, {"key": key, "version": ver})
         return ver
 
     def handle_kv(self, data):
@@ -237,11 +232,10 @@ class Node:
                 "amount": amount,
             }
             self.balance -= amount
-
-        if to_node == self.node_id:
-            self.handle_transfer(tx)
-        else:
-            self.queue_send("transfer", to_node, tx)
+            if to_node == self.node_id:
+                self.handle_transfer(tx)
+            else:
+                self.queue_send("transfer", to_node, tx)
         return tx
 
     def handle_transfer(self, tx):
@@ -316,35 +310,20 @@ def post_json(addr, path, body, timeout=1.0):
         return resp.status
 
 
-def retry_worker():
-    endpoints = {
-        "chat": "/internal/chat",
-        "kv": "/internal/kv",
-        "transfer": "/internal/transfer",
-        "marker": "/internal/marker",
-    }
-    while node.running:
+def retry_worker(peer):
+    queue = node.outbox[peer]
+    while True:
         with node.cv:
-            while not node.outbox and node.running:
-                node.cv.wait(timeout=0.2)
-            if not node.running:
-                break
-            item = node.outbox[0]
-
-        addr = node.peers.get(item["target"])
-        if not addr:
-            with node.cv:
-                if node.outbox and node.outbox[0]["id"] == item["id"]:
-                    node.outbox.pop(0)
-            continue
-
+            while not queue:
+                node.cv.wait()
+            item = queue[0]
         try:
-            post_json(addr, endpoints[item["kind"]], item["data"], timeout=1.0)
-            with node.cv:
-                if node.outbox and node.outbox[0]["id"] == item["id"]:
-                    node.outbox.pop(0)
-        except (urllib.error.URLError, TimeoutError, OSError):
+            post_json(node.peers[peer], "/internal/" + item["kind"], item["data"])
+        except (OSError, http.client.HTTPException):
             time.sleep(0.25)
+            continue
+        with node.cv:
+            queue.pop(0)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -403,6 +382,15 @@ class Handler(BaseHTTPRequestHandler):
 
         self._reply(404, {"error": "not found"})
 
+    def do_PUT(self):
+        path = urlparse(self.path).path
+        body = self._read_body()
+        if path.startswith("/kv/"):
+            ver = node.kv_put(path[4:], body.get("value", ""), body.get("context", {}))
+            self._reply(200, {"ok": True, "vc": ver["vc"]})
+            return
+        self._reply(404, {"error": "not found"})
+
     def do_POST(self):
         path = urlparse(self.path).path
         body = self._read_body()
@@ -410,12 +398,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/say":
             msg = node.say(body.get("text", ""))
             self._reply(200, {"ok": True, "id": msg["id"]})
-            return
-
-        if path.startswith("/kv/"):
-            key = path[4:]
-            ver = node.kv_put(key, body.get("value", ""), body.get("context", {}))
-            self._reply(200, {"ok": True, "vc": ver["vc"]})
             return
 
         if path == "/transfer":
@@ -452,17 +434,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    t = threading.Thread(target=retry_worker, daemon=True)
-    t.start()
+    for peer in node.peers:
+        threading.Thread(target=retry_worker, args=(peer,), daemon=True).start()
     server = ThreadingHTTPServer(("0.0.0.0", 8000), Handler)
     server.daemon_threads = True
-    try:
-        server.serve_forever()
-    finally:
-        node.running = False
-        with node.cv:
-            node.cv.notify_all()
-        server.server_close()
+    server.serve_forever()
 
 
 if __name__ == "__main__":
